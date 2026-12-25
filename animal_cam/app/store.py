@@ -6,7 +6,7 @@ import sqlite3
 
 from dateutil.parser import isoparse
 
-# "approved" means approved while posting was off; those clips are never posted later.
+# "approved" means approved while posting was off; they are queued once it is on.
 PENDING, APPROVED, SKIPPED, EXPIRED, TOO_SHORT = (
     "pending", "approved", "skipped", "expired", "too_short")
 QUEUED, PUBLISHING, POSTED, FAILED = "queued", "publishing", "posted", "failed"
@@ -32,20 +32,13 @@ class Store:
             for column in ("container", "posted_at"):  # added in 0.2.0
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE clips ADD COLUMN {column} TEXT")
-            self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
-            self.db.execute("INSERT OR IGNORE INTO meta VALUES ('started_at', ?)",
-                            (now().isoformat(),))
 
-    def new_clips(self, clips):
-        """Unseen clips, oldest first. The very first run also takes the newest old clip."""
-        started = isoparse(self.db.execute(
-            "SELECT value FROM meta WHERE key='started_at'").fetchone()[0])
+    def new_clips(self, clips, since):
+        """Unseen clips recorded after `since`, oldest first."""
         seen = {r[0] for r in self.db.execute("SELECT id FROM clips")}
-        clips = sorted((c for c in clips if not c.get("deleted")),
-                       key=lambda c: isoparse(c["created_at"]))
-        fresh = [c for c in clips
-                 if clip_id(c) not in seen and isoparse(c["created_at"]) >= started]
-        return fresh or (clips[-1:] if not seen else [])
+        return sorted((c for c in clips if not c.get("deleted") and clip_id(c) not in seen
+                       and isoparse(c["created_at"]) >= since),
+                      key=lambda c: isoparse(c["created_at"]))
 
     def add(self, clip, status, reason, file):
         token = secrets.token_hex(8)

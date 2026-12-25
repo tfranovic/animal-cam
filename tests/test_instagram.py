@@ -34,6 +34,7 @@ class Fake:
     def __init__(self, publish="ok", process="FINISHED"):
         self.publish_mode, self.process = publish, process
         self.objects, self.published, self.log, self.refreshes = {}, [], [], 0
+        self.made, self.quota = 0, 50
 
     async def start(self):
         app = web.Application(client_max_size=2**26)
@@ -61,10 +62,14 @@ class Fake:
             return web.json_response({"data": [{"user_id": "9", "username": "cam"}]})
         if path.endswith("/9/media"):
             body = await request.json()
-            assert body["media_type"] == "REELS" and body["caption"] == "hi"
+            assert body["media_type"] == "REELS" and body["caption"].startswith("hi\n\nBird 1 • ")
             async with ClientSession() as http, http.get(body["video_url"]) as video:
                 assert await video.read() == b"video"
-            return web.json_response({"id": "c1"})
+            self.made += 1
+            return web.json_response({"id": f"c{self.made}"})
+        if path.endswith("/content_publishing_limit"):
+            return web.json_response({"data": [{"quota_usage": len(self.published),
+                                                "config": {"quota_total": self.quota}}]})
         if path.endswith("/media_publish"):
             if self.publish_mode != "refuse":
                 self.published.append((await request.json())["creation_id"])
@@ -74,7 +79,7 @@ class Fake:
                 return web.json_response({"error": {"message": "nope"}}, status=400)
             return web.Response(status=502)  # it worked, but the answer got lost
         return web.json_response(
-            {"status_code": "PUBLISHED" if "c1" in self.published else self.process})
+            {"status_code": "PUBLISHED" if path.split("/")[-1] in self.published else self.process})
 
 
 def make(fake, http, folder, limit=5):
@@ -136,23 +141,63 @@ def test_processing_error_retries_then_gives_up(paths):  # noqa: F811
     run(go())
 
 
-def test_restart_limit_and_old_approvals(paths):  # noqa: F811
+def test_startup_posts_everything_missed_in_order(paths):  # noqa: F811
     async def go():
         fake = Fake()
         await fake.start()
         async with ClientSession() as http:
-            pub, s, _ = make(fake, http, paths, limit=1)
+            pub, s, _ = make(fake, http, paths, limit=4)
             old = s.add(clip(1), store.APPROVED, "", "v.mp4")  # approved while posting was off
-            stuck = s.add(clip(2), store.QUEUED, "", "v.mp4")
-            s.publishing(stuck["token"], "c9")  # stopped mid-publish, never went out
+            retry = s.add(clip(2, 2), store.FAILED, "", "v.mp4")
+            out = s.add(clip(5, 2), store.QUEUED, "", "v.mp4")
+            s.publishing(out["token"], "x1")
+            s.set(out["token"], store.FAILED)
+            fake.published.append("x1")  # marked failed, but Instagram did post it
+            no = s.add(clip(6, 2), store.SKIPPED, "", "v.mp4")
             first = s.add(clip(3, 3), store.QUEUED, "", "v.mp4")
             second = s.add(clip(4, 4), store.QUEUED, "", "v.mp4")
             await pub.step()
-            assert [s.get(r["token"])["status"] for r in (old, stuck, first, second)] == [
-                "approved", "failed", "posted", "queued"]
-            assert len(fake.published) == 1
+            assert [s.get(r["token"])["status"] for r in (old, retry, out, no, first, second)] == [
+                "posted", "posted", "posted", "skipped", "posted", "queued"]
+            assert fake.published == ["x1", "c1", "c2", "c3"]
+            times = [s.get(r["token"])["posted_at"] for r in (old, retry, first)]
+            assert times == sorted(times)
+            pub.options = dataclasses.replace(pub.options, max_posts_per_day=20)
+            fake.quota = 4
+            await pub.step()  # Instagram's own limit
+            assert s.get(second["token"])["status"] == "queued"
         await fake.runner.cleanup()
     run(go())
+
+
+def test_interrupted_startup_check_is_finished_later(paths, monkeypatch):  # noqa: F811
+    async def go():
+        fake = Fake()
+        await fake.start()
+        async with ClientSession() as http:
+            pub, s, _ = make(fake, http, paths)
+            row = s.add(clip(1), store.QUEUED, "", "v.mp4")
+            s.publishing(row["token"], "x1")
+            s.set(row["token"], store.FAILED)
+            real = pub.instagram.status
+
+            async def offline(_):
+                raise TimeoutError
+            pub.instagram.status = offline
+            with pytest.raises(TimeoutError):
+                await pub.step()
+            pub.instagram.status = real
+            await pub.step()
+            assert s.get(row["token"])["status"] == "posted"
+        await fake.runner.cleanup()
+    run(go())
+
+
+def test_caption_uses_eastern_time():
+    row = {"camera": "Bird 1", "created_at": "2026-12-25T02:06:10+00:00"}
+    assert publisher.caption(row, "") == "Bird 1 • December 24, 2026 at 9:06 PM EST"
+    row["created_at"] = "2026-07-01T16:00:00+00:00"
+    assert publisher.caption(row, "Hi!") == "Hi!\n\nBird 1 • July 1, 2026 at 12:00 PM EDT"
 
 
 def test_token_refresh_and_replacement(paths):  # noqa: F811

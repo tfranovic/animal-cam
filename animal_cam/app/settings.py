@@ -1,9 +1,11 @@
 """Paths and options. Home Assistant writes the options to /data/options.json."""
 
+import datetime as dt
 import json
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 LOCAL = Path(__file__).resolve().parents[2] / ".local" if "ANIMAL_CAM_DATA" not in os.environ else None
 DATA = Path(os.environ.get("ANIMAL_CAM_DATA") or LOCAL)
@@ -13,6 +15,7 @@ CLIPS = MEDIA / "originals"
 READY = MEDIA / "ready"
 
 FRAMINGS = ("landscape", "square", "portrait")  # portrait is 4:5
+EASTERN = ZoneInfo("America/New_York")
 MODES = ("ask_always", "auto_when_sure")
 INSTAGRAM_KEYS = ("instagram_token", "r2_endpoint", "r2_bucket", "r2_access_key_id",
                   "r2_secret_access_key")
@@ -43,7 +46,8 @@ class Options:
     poll_seconds: int
     cameras: dict
     post_to_instagram: bool = False
-    max_posts_per_day: int = 5
+    max_posts_per_day: int = 20
+    catch_up_days: int = 7
     instagram_token: str = field(default="", repr=False)
     r2_endpoint: str = ""
     r2_bucket: str = ""
@@ -57,6 +61,10 @@ class Options:
 
     def camera(self, name):
         return self.cameras.get(name, CameraSettings())
+
+
+def eastern(created_at):
+    return dt.datetime.fromisoformat(created_at).astimezone(EASTERN)
 
 
 def load(path=None):
@@ -76,6 +84,7 @@ def load(path=None):
         poll_seconds=max(60, int(raw["poll_seconds"])),
         cameras=cameras,
         post_to_instagram=raw.get("post_to_instagram", False),
-        max_posts_per_day=raw.get("max_posts_per_day", 5),
+        max_posts_per_day=raw.get("max_posts_per_day", 20),
+        catch_up_days=raw.get("catch_up_days", 7),
         **{key: (raw.get(key) or "").strip() for key in INSTAGRAM_KEYS},
     )

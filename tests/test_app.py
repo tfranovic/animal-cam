@@ -189,13 +189,37 @@ def test_reconnect_asks_again_and_code_reply(paths, monkeypatch):
     run(go())
 
 
-def test_first_run_takes_only_newest_old_clip(paths):
-    s = store.Store(paths / "x.db")
-    old = [clip(1, -60), clip(2, -30)]
-    assert [c["id"] for c in s.new_clips(old)] == [2]
-    s.add(old[1], store.PENDING, "", "")
-    assert s.new_clips(old) == []
-    assert [c["id"] for c in s.new_clips([*old, clip(3)])] == [3]
+def test_catch_up_asks_a_few_at_a_time_in_order(paths, monkeypatch):
+    monkeypatch.setattr(detect, "decide", lambda _: ("auto", "why"))
+    monkeypatch.setattr(video, "probe_seconds", lambda _: 10)
+    monkeypatch.setattr(video, "convert", lambda *_: None)
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(main.asyncio, "sleep", lambda s: real_sleep(min(s, 0.01)))
+
+    async def go():
+        ha = FakeHA()
+        await ha.start(monkeypatch)
+        async with ClientSession() as http:
+            app = main.App(options("ask_always"), http)
+            day = 24 * 60
+            clips = [clip(n, -n * day / 2) for n in range(1, 9)] + [clip(99, -9 * day)]
+            blink = FakeBlink([], b"0000ftyp")
+            await app.poll(blink)
+            assert app.catching_up  # an empty answer doesn't end the catch-up
+            blink.clips = clips
+            await app.poll(blink)
+            assert not app.catching_up
+            rows = app.store.pending()
+            assert [r["id"] for r in rows] == ["8", "7", "6", "5", "4", "3", "2", "1"]
+            assert [n["data"]["tag"][11:] for n in ha.asks()] == [r["token"] for r in rows[:5]]
+            await app.on_action(ha.asks()[0]["data"]["actions"][1]["action"], None)
+            assert ha.asks()[-1]["data"]["tag"][11:] == rows[5]["token"] and len(ha.asks()) == 6
+            for token in app.asked:
+                app.asked[token] -= dt.timedelta(hours=2)
+            await app.ask_next()  # ignored questions don't block the rest
+            assert len(ha.asks()) == 8
+        await ha.runner.cleanup()
+    run(go())
 
 
 @pytest.mark.parametrize("framing,audio", [("landscape", False), ("square", True), ("portrait", False)])

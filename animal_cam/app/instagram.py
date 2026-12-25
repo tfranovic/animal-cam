@@ -97,6 +97,16 @@ class Instagram:
         return (await self._call("GET", f"{VERSION}/{container}",
                                  {"fields": "status_code"}))["status_code"]
 
+    async def has_room(self):
+        """Whether Instagram's own rolling 24-hour limit allows another post."""
+        try:
+            data = (await self._call("GET", f"{VERSION}/{self.user_id}/content_publishing_limit",
+                                     {"fields": "quota_usage,config"}))["data"][0]
+            return data["quota_usage"] < data["config"]["quota_total"]
+        except (InstagramError, KeyError, IndexError, TypeError) as error:
+            log.warning("Could not read Instagram's posting limit: %s", error)
+            return True  # max_posts_per_day still applies
+
     async def publish(self, container):
         await self._call("POST", f"{VERSION}/{self.user_id}/media_publish",
                          body={"creation_id": container})

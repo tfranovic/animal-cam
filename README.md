@@ -13,7 +13,8 @@ for animals and people locally.
    (`mobile_app_...`), save, then start it.
 4. If Blink sends a verification code, reply to the notification with it.
 
-The first start asks about the newest clip from the last 24 hours, if there is one.
+On every start it catches up on clips from the last 7 days (adjustable) that weren't handled
+yet, oldest first. The approval mode applies to these too.
 
 ## Connect Instagram
 

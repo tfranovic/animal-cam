@@ -15,10 +15,13 @@ configuration:
     name: Seconds between checks
   post_to_instagram:
     name: Post to Instagram
-    description: When off, approved clips are only marked as approved and are never posted later.
+    description: When off, approved clips wait, and are posted once this is on.
   max_posts_per_day:
     name: Most posts in 24 hours
-    description: Extra approved clips wait their turn.
+    description: Extra clips wait their turn. Instagram's own limit also applies.
+  catch_up_days:
+    name: Days to catch up on
+    description: On start, handle clips from this many past days that weren't handled yet.
   instagram_token:
     name: Instagram access token
     description: From your Meta app, Instagram > API setup > Generate token. Renewed automatically.
@@ -36,4 +39,5 @@ configuration:
     description: >-
       Names must match the Blink app. crop_position is the centre of the crop,
       from 0 (left) to 100 (right), and is ignored for landscape.
-      The caption is used for Instagram posts.
+      The caption is optional text
+      placed above the camera name and Eastern date and time.

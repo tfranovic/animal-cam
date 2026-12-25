@@ -15,15 +15,35 @@ RETRY_SECONDS = 300
 IDLE_SECONDS = 600
 
 
+def caption(row, text):
+    """The camera's own text, if any, then its name and the Eastern recording time."""
+    when = settings.eastern(row["created_at"])
+    stamp = f"{row['camera']} • {when:%B} {when.day}, {when.year} at {when:%-I:%M %p %Z}"
+    return f"{text.strip()}\n\n{stamp}".strip()
+
+
 class Publisher:
     def __init__(self, options, store, instagram, r2, tell):
         self.options, self.store = options, store
         self.instagram, self.r2, self.tell = instagram, r2, tell
         self.wake = asyncio.Event()
+        self.caught_up = asyncio.Event()  # set once older missed clips are queued
         self.tries = {}
+        self.requeued = False
         self.complained = False
 
+    async def requeue(self):
+        """At startup, queue every approved clip that never made it to Instagram."""
+        for row in self.store.with_status(st.APPROVED):
+            self.store.set(row["token"], st.QUEUED)
+        for row in self.store.with_status(st.FAILED):
+            if row["container"] and await self.instagram.status(row["container"]) == "PUBLISHED":
+                self.store.posted(row["token"])
+            else:
+                self.store.set(row["token"], st.QUEUED)
+
     async def run(self):
+        await self.caught_up.wait()
         while True:
             self.wake.clear()
             delay = IDLE_SECONDS
@@ -46,12 +66,18 @@ class Publisher:
     async def step(self):
         if not self.instagram.user_id:
             log.info("Connected to Instagram as %s", await self.instagram.connect())
+        if not self.requeued:
+            await self.requeue()
+            self.requeued = True
         await self.instagram.refresh()
         for row in self.store.with_status(st.PUBLISHING):
             await self.settle(row)
         while queued := self.store.with_status(st.QUEUED):
             if self.store.posted_last_day() >= self.options.max_posts_per_day:
                 log.info("Daily limit reached; %d clips waiting", len(queued))
+                return
+            if not await self.instagram.has_room():
+                log.info("Instagram's own limit reached; %d clips waiting", len(queued))
                 return
             await self.post(queued[0])
 
@@ -65,7 +91,7 @@ class Publisher:
             try:
                 link = await self.r2.upload(path, key)
                 container = await self.instagram.prepare(
-                    link, self.options.camera(row["camera"]).caption)
+                    link, caption(row, self.options.camera(row["camera"]).caption))
             finally:
                 # Instagram has its own copy by now, or never will.
                 try:

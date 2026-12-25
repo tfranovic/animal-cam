@@ -19,6 +19,8 @@ from r2 import R2
 
 log = logging.getLogger("animal_cam")
 LOOKBACK = dt.timedelta(hours=24)  # clips can reach the cloud late
+ASK_AT_ONCE = 5  # unanswered questions on the phone at a time
+ASK_NEXT = dt.timedelta(hours=1)  # move on from questions ignored for this long
 KEEP_READY = dt.timedelta(days=14)  # converted copies; originals are always kept
 MIN_SECONDS = 3  # Instagram's minimum Reel length
 CODE_TIMEOUT = 600
@@ -39,16 +41,18 @@ class App:
                    options.r2_secret_access_key), self.ha.notify)
         self.yes = st.QUEUED if self.publisher else st.APPROVED
         self.connected = asyncio.Event()
+        self.asked = {}  # clip token -> when we asked
+        self.catching_up = True
         self.code_action = None
         self.code = None
 
     # Notifications
 
     async def ask(self, row):
-        when = dt.datetime.fromisoformat(row["created_at"]).astimezone()
+        when = settings.eastern(row["created_at"])
         await self.ha.notify(
             f"Post this clip? {row['reason']}",
-            title=f"{row['camera']}, {when:%a %H:%M}",
+            title=f"{row['camera']}, {when:%a %-I:%M %p}",
             tag=f"animal_cam_{row['token']}",
             video=f"/media/local/animal_cam/ready/{row['file']}",
             actions=[
@@ -59,9 +63,21 @@ class App:
 
     async def on_connect(self):
         # A tap made while we were away is lost, so ask again. The tag replaces the old one.
-        for row in self.store.pending():
-            await self.ask(row)
+        self.asked.clear()
+        await self.ask_next()
         self.connected.set()
+
+    async def ask_next(self):
+        """Ask about undecided clips, oldest first, without flooding the phone."""
+        pending = self.store.pending()
+        recent = st.now() - ASK_NEXT
+        open_now = sum(self.asked.get(r["token"], recent) > recent for r in pending)
+        for row in [r for r in pending if r["token"] not in self.asked]:
+            if open_now >= ASK_AT_ONCE:
+                break
+            self.asked[row["token"]] = st.now()
+            open_now += 1
+            await self.ask(row)
 
     async def on_action(self, action, reply):
         if self.code and action == self.code_action and not self.code.done():
@@ -75,6 +91,7 @@ class App:
                     await self.ha.clear(f"animal_cam_{row['token']}")
                     if status == self.yes:
                         self.approved(row)
+                    await self.ask_next()
 
     def approved(self, row):
         if self.publisher:
@@ -133,20 +150,27 @@ class App:
         if sure:
             self.approved(row)
         else:
-            await self.ask(row)
+            await self.ask_next()
 
     async def poll(self, blink):
-        clips = await blink.get_videos_metadata(since=(st.now() - LOOKBACK).isoformat())
+        window = dt.timedelta(days=self.options.catch_up_days) if self.catching_up else LOOKBACK
+        since = st.now() - window
+        clips = await blink.get_videos_metadata(since=since.isoformat())
         blink_client.save_session(blink.auth)  # tokens can rotate during any request
-        new = self.store.new_clips(clips)
+        new = self.store.new_clips(clips, since)
         log.info("%d recent clips, %d new", len(clips), len(new))
+        failed = False
         for clip in new:
             try:
                 await self.process(blink, clip)
             except Exception as error:  # left unrecorded, so the next poll retries it
+                failed = True
                 log.error("%s %s failed: %s", clip["device_name"], clip["created_at"],
                           getattr(error, "stderr", None) or error)
             await asyncio.sleep(2)
+        if clips and not failed:  # an empty list can also mean Blink had a problem
+            self.catching_up = False
+        await self.ask_next()
 
     def tidy(self):
         """Remove old converted copies, which can be remade from the originals."""
@@ -176,6 +200,8 @@ class App:
                     self.tidy()
                 except Exception:
                     log.exception("Check failed; trying again later")
+                if self.publisher:
+                    self.publisher.caught_up.set()
                 await asyncio.sleep(self.options.poll_seconds)
         finally:
             for task in tasks:
