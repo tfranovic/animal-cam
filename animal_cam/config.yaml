@@ -1,5 +1,5 @@
 name: Animal Cam
-version: "0.3.1"
+version: "0.4.0"
 slug: animal_cam
 description: Picks out animal clips from Blink cameras and asks on your phone before posting
 url: https://github.com/tfranovic/animal-cam

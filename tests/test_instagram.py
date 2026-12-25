@@ -3,6 +3,7 @@
 import asyncio
 import datetime as dt
 import sqlite3
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -35,6 +36,7 @@ class Fake:
         self.publish_mode, self.process = publish, process
         self.objects, self.published, self.log, self.refreshes = {}, [], [], 0
         self.made, self.quota = 0, 50
+        self.accounts, self.expires = [{"id": "9", "username": "cam"}], 0
 
     async def start(self):
         app = web.Application(client_max_size=2**26)
@@ -58,6 +60,10 @@ class Fake:
             self.refreshes += 1
             return web.json_response({"access_token": "new", "expires_in": 5184000})
         assert request.headers["Authorization"].startswith("Bearer ")
+        if path.endswith("/me/assigned_instagram_accounts"):
+            return web.json_response({"data": self.accounts})
+        if path.endswith("/debug_token"):
+            return web.json_response({"data": {"expires_at": self.expires}})
         if path.endswith("/me"):
             return web.json_response({"data": [{"user_id": "9", "username": "cam"}]})
         if path.endswith("/9/media"):
@@ -82,7 +88,7 @@ class Fake:
             {"status_code": "PUBLISHED" if path.split("/")[-1] in self.published else self.process})
 
 
-def make(fake, http, folder, limit=5):
+def make(fake, http, folder, limit=5, token="IGtok"):
     opts = dataclasses.replace(
         options("ask_always"), post_to_instagram=True, max_posts_per_day=limit,
         instagram_token="tok", r2_endpoint=fake.url + "/buck", r2_bucket="buck",
@@ -94,7 +100,7 @@ def make(fake, http, folder, limit=5):
     async def tell(message):
         told.append(message)
     return publisher.Publisher(
-        opts, s, instagram.Instagram(http, "tok", fake.url),
+        opts, s, instagram.Instagram(http, token, fake.url),
         r2.R2(http, opts.r2_endpoint, "buck", "a", "s"), tell), s, told
 
 
@@ -106,14 +112,15 @@ def fast(paths, monkeypatch):  # noqa: F811
     (settings.READY / "v.mp4").write_bytes(b"video")
 
 
+@pytest.mark.parametrize("token", ["IGtok", "EAAtok"])
 @pytest.mark.parametrize("mode,status,count", [
     ("ok", "posted", 1), ("refuse", "failed", 0), ("lost", "posted", 1)])
-def test_publish(paths, mode, status, count):  # noqa: F811
+def test_publish(paths, mode, status, count, token):  # noqa: F811
     async def go():
         fake = Fake(mode)
         await fake.start()
         async with ClientSession() as http:
-            pub, s, told = make(fake, http, paths)
+            pub, s, told = make(fake, http, paths, token=token)
             row = s.add(clip(1), store.QUEUED, "", "v.mp4")
             await pub.step()
             await pub.step()
@@ -205,14 +212,38 @@ def test_token_refresh_and_replacement(paths):  # noqa: F811
         fake = Fake()
         await fake.start()
         async with ClientSession() as http:
-            ig = instagram.Instagram(http, "tok", fake.url)
+            ig = instagram.Instagram(http, "IGtok", fake.url)
             await ig.refresh()
             assert fake.refreshes == 0
             ig.since -= 8 * 86400
             await ig.refresh()
             assert (fake.refreshes, ig.token) == (1, "new")
-            assert instagram.Instagram(http, "tok").token == "new"
+            assert instagram.Instagram(http, "IGtok").token == "new"
             assert instagram.Instagram(http, "pasted").token == "pasted"
+        await fake.runner.cleanup()
+    run(go())
+
+
+def test_unified_token(paths):  # noqa: F811
+    async def go():
+        fake = Fake()
+        await fake.start()
+        async with ClientSession() as http:
+            assert instagram.Instagram(http, "IGx").host == "https://graph.instagram.com"
+            assert instagram.Instagram(http, "EAAx").host == "https://graph.facebook.com"
+            ig = instagram.Instagram(http, "EAAtok", fake.url)
+            assert await ig.connect() == "cam" and ig.user_id == "9"
+            ig.since -= 30 * 86400
+            assert await ig.refresh() is None  # never expires
+            fake.expires = time.time() + 5.5 * 86400
+            assert await ig.refresh() is None  # checked once a day
+            ig.expiry_checked = 0
+            assert "expires in 5 days" in await ig.refresh()
+            assert fake.refreshes == 0 and ig.token == "EAAtok"
+            for accounts in ([], [{"id": "1", "username": "a"}, {"id": "2", "username": "b"}]):
+                fake.accounts = accounts
+                with pytest.raises(instagram.InstagramError, match="exactly one"):
+                    await ig.connect()
         await fake.runner.cleanup()
     run(go())
 

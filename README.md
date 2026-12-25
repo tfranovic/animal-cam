@@ -23,9 +23,13 @@ Needs an Instagram Business or Creator account and a Cloudflare account.
 1. **Cloudflare:** create a private R2 bucket. Under R2 > API Tokens > Manage, create a token
    with Object Read & Write for that bucket only. Note the access key ID, secret access key
    and S3 API address.
-2. **Meta:** at developers.facebook.com, create a Business app and add Instagram. Under
-   Instagram > API setup with Instagram business login, add your account and choose
-   Generate token.
+2. **Meta:** at developers.facebook.com, create an app owned by a business portfolio, with the
+   use case for managing messaging and content on Instagram. Choose Customize > API setup
+   with Unified login. In the configuration, keep the `instagram_basic` and
+   `instagram_content_publish` permissions and, if offered, a token that never expires.
+   Under Generate access tokens, add your account as an Instagram Tester, accept the invite on
+   Instagram's website (Settings > Website permissions > Apps and websites > Tester invites),
+   then choose Generate token. Tokens from older Instagram login apps work too.
 3. Enter these on the Configuration tab, turn on Post to Instagram, and restart the add-on.
 
 Each video is on R2 only while Instagram fetches it, behind a link that expires in an hour.

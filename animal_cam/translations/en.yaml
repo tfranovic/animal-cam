@@ -24,7 +24,7 @@ configuration:
     description: On start, handle clips from this many past days that weren't handled yet.
   instagram_token:
     name: Instagram access token
-    description: From your Meta app, Instagram > API setup > Generate token. Renewed automatically.
+    description: From your Meta app, under API setup with Unified login > Generate access tokens.
   r2_endpoint:
     name: Cloudflare R2 S3 API address
     description: For example https://ACCOUNT_ID.r2.cloudflarestorage.com

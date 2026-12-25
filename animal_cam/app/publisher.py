@@ -69,7 +69,8 @@ class Publisher:
         if not self.requeued:
             await self.requeue()
             self.requeued = True
-        await self.instagram.refresh()
+        if warning := await self.instagram.refresh():
+            await self.tell(warning)
         for row in self.store.with_status(st.PUBLISHING):
             await self.settle(row)
         while queued := self.store.with_status(st.QUEUED):

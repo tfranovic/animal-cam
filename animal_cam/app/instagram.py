@@ -1,4 +1,9 @@
-"""Publish Reels with the official Instagram API (Instagram login)."""
+"""Publish Reels with the official Instagram API.
+
+Meta has two kinds of token. Newer apps use Unified login (graph.facebook.com), whose
+tokens can't be renewed here but may never expire. Older apps use Instagram login
+(graph.instagram.com, tokens starting with "IG"), renewed weekly.
+"""
 
 import asyncio
 import hashlib
@@ -12,10 +17,13 @@ import aiohttp
 import settings
 
 log = logging.getLogger("instagram")
-HOST = "https://graph.instagram.com"
+INSTAGRAM_HOST = "https://graph.instagram.com"
+UNIFIED_HOST = "https://graph.facebook.com"
 VERSION = "v27.0"
 TOKEN_FILE = settings.DATA / "instagram_token.json"
 REFRESH_SECONDS = 7 * 86400  # tokens last 60 days
+EXPIRY_CHECK_SECONDS = 86400
+EXPIRY_WARNING_DAYS = 10
 POLL_SECONDS = 20
 POLL_TRIES = 30
 
@@ -25,9 +33,11 @@ class InstagramError(Exception):
 
 
 class Instagram:
-    def __init__(self, http, token, host=HOST):
+    def __init__(self, http, token, host=None):
         self.http = http
-        self.host = host
+        self.unified = not token.startswith("IG")
+        self.host = host or (UNIFIED_HOST if self.unified else INSTAGRAM_HOST)
+        self.expiry_checked = 0
         self.configured = hashlib.sha256(token.encode()).hexdigest()
         self.token, self.since = token, None
         if TOKEN_FILE.exists():
@@ -66,6 +76,15 @@ class Instagram:
 
     async def connect(self):
         """Look up the account behind the token. Returns its username."""
+        if self.unified:
+            accounts = (await self._call("GET", f"{VERSION}/me/assigned_instagram_accounts",
+                                         {"fields": "id,username"})).get("data") or []
+            if len(accounts) != 1:
+                names = ", ".join(a.get("username", "?") for a in accounts) or "none"
+                raise InstagramError("The token must cover exactly one Instagram account, "
+                                     f"but it covers: {names}. Generate a new token.")
+            self.user_id = accounts[0]["id"]
+            return accounts[0].get("username")
         data = await self._call("GET", f"{VERSION}/me", {"fields": "user_id,username"})
         if isinstance(data.get("data"), list):
             data = data["data"][0]
@@ -73,12 +92,36 @@ class Instagram:
         return data.get("username")
 
     async def refresh(self):
+        """Keep the token alive. Returns a warning for the user, or None."""
+        if self.unified:
+            return await self._expiry_warning()
         if time.time() - self.since < REFRESH_SECONDS:
             return
         data = await self._call("GET", "refresh_access_token",
                                 {"grant_type": "ig_refresh_token", "access_token": self.token})
         self._save(data["access_token"])
         log.info("Renewed the Instagram token")
+
+    async def _expiry_warning(self):
+        if time.time() - self.expiry_checked < EXPIRY_CHECK_SECONDS:
+            return None
+        self.expiry_checked = time.time()
+        try:
+            data = (await self._call("GET", f"{VERSION}/debug_token",
+                                     {"input_token": self.token}))["data"]
+        except (InstagramError, KeyError) as error:
+            log.warning("Could not read when the Instagram token expires: %s", error)
+            return None
+        expires = data.get("expires_at") or 0
+        if not expires:
+            log.info("The Instagram token doesn't expire")
+            return None
+        days = int((expires - time.time()) // 86400)
+        log.info("The Instagram token expires in %d days", days)
+        if days <= EXPIRY_WARNING_DAYS:
+            return (f"Your Instagram token expires in {days} days. Generate a new one in your "
+                    "Meta app and enter it in the add-on.")
+        return None
 
     async def prepare(self, video_url, caption):
         """Have Instagram fetch and process the video. Returns the container id."""
