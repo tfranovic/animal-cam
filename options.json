@@ -1,6 +1,0 @@
-{
-  "cameras": [
-    {"name": "Bird 1", "framing": "square", "crop_position": 45, "audio": false},
-    {"name": "Squirrel 1", "framing": "landscape", "crop_position": 50, "audio": false}
-  ]
-}

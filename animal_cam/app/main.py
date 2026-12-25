@@ -1,0 +1,179 @@
+"""Animal Cam: watch Blink, prepare clips, and decide or ask what to post.
+
+Instagram isn't connected yet, so approved clips are only marked as approved.
+"""
+
+import asyncio
+import datetime as dt
+import logging
+import secrets
+
+from aiohttp import ClientSession
+
+import blink_client
+import detect
+import settings
+import store as st
+import video
+from homeassistant import HomeAssistant
+
+log = logging.getLogger("animal_cam")
+LOOKBACK = dt.timedelta(hours=24)  # clips can reach the cloud late
+KEEP_READY = dt.timedelta(days=14)  # converted copies; originals are always kept
+MIN_SECONDS = 3  # Instagram's minimum Reel length
+CODE_TIMEOUT = 600
+LOGIN_RETRY_MINUTES = (5, 15, 60, 60, 60)
+
+
+class App:
+    def __init__(self, options, http):
+        self.options = options
+        self.http = http
+        self.store = st.Store(settings.DATA / "animal_cam.db")
+        self.ha = HomeAssistant(http, options.notify_service)
+        self.connected = asyncio.Event()
+        self.code_action = None
+        self.code = None
+
+    # Notifications
+
+    async def ask(self, row):
+        when = dt.datetime.fromisoformat(row["created_at"]).astimezone()
+        await self.ha.notify(
+            f"Post this clip? {row['reason']}",
+            title=f"{row['camera']}, {when:%a %H:%M}",
+            tag=f"animal_cam_{row['token']}",
+            video=f"/media/local/animal_cam/ready/{row['file']}",
+            actions=[
+                {"action": f"ANIMAL_CAM_POST_{row['token']}", "title": "Post"},
+                {"action": f"ANIMAL_CAM_SKIP_{row['token']}", "title": "Skip"},
+            ],
+        )
+
+    async def on_connect(self):
+        # A tap made while we were away is lost, so ask again. The tag replaces the old one.
+        for row in self.store.pending():
+            await self.ask(row)
+        self.connected.set()
+
+    async def on_action(self, action, reply):
+        if self.code and action == self.code_action and not self.code.done():
+            self.code.set_result((reply or "").strip())
+            return
+        for prefix, status in (("ANIMAL_CAM_POST_", st.APPROVED), ("ANIMAL_CAM_SKIP_", st.SKIPPED)):
+            if action.startswith(prefix):
+                row = self.store.decide(action.removeprefix(prefix), status)
+                if row:
+                    log.info("%s by you: %s", status, row["file"])
+                    await self.ha.clear(f"animal_cam_{row['token']}")
+                    if status == st.APPROVED:
+                        await self.approved(row)
+
+    async def approved(self, row):
+        """Instagram posting will go here."""
+        log.info("Approved, not posted (Instagram isn't connected yet): %s", row["file"])
+
+    async def ask_code(self):
+        self.code_action = f"ANIMAL_CAM_CODE_{secrets.token_hex(8)}"
+        self.code = asyncio.get_running_loop().create_future()
+        log.info("Blink wants a verification code; reply to the notification on your phone")
+        await self.ha.notify(
+            "Blink sent you a verification code. Reply here with it within 10 minutes.",
+            tag="animal_cam_code",
+            actions=[{"action": self.code_action, "title": "Enter code", "behavior": "textInput"}],
+        )
+        try:
+            return await asyncio.wait_for(self.code, CODE_TIMEOUT)
+        finally:
+            self.code = None
+            await self.ha.clear("animal_cam_code")
+
+    # Blink
+
+    async def login(self):
+        """Log in, with few and slow retries so Blink doesn't lock the account."""
+        for minutes in (*LOGIN_RETRY_MINUTES, None):
+            try:
+                return await blink_client.login(
+                    self.http, self.options.blink_username, self.options.blink_password,
+                    self.ask_code)
+            except TimeoutError:
+                raise SystemExit("No verification code arrived in time. Start the add-on again.")
+            except Exception as error:
+                log.error("%s: %s", type(error).__name__, error)
+            if minutes:
+                log.info("Trying Blink again in %d minutes", minutes)
+                await asyncio.sleep(minutes * 60)
+        raise SystemExit("Giving up on the Blink login. Check the email and password.")
+
+    async def process(self, blink, clip):
+        source = await blink_client.download(blink, clip)
+        if await asyncio.to_thread(video.probe_seconds, source) < MIN_SECONDS:
+            self.store.add(clip, st.TOO_SHORT, "Too short for Instagram.", None)
+            return
+        camera = self.options.camera(clip["device_name"])
+        await asyncio.to_thread(video.convert, source, settings.READY / source.name, camera)
+        try:
+            verdict, reason = await asyncio.to_thread(detect.decide, source)
+        except Exception:  # never approve what couldn't be checked
+            log.exception("Could not check %s", source.name)
+            verdict, reason = "ask", "It couldn't be checked."
+        sure = verdict == "auto" and self.options.mode == "auto_when_sure"
+        row = self.store.add(clip, st.APPROVED if sure else st.PENDING, reason, source.name)
+        log.info("%s: %s (%s)", source.name, row["status"], reason)
+        await (self.approved(row) if sure else self.ask(row))
+
+    async def poll(self, blink):
+        clips = await blink.get_videos_metadata(since=(st.now() - LOOKBACK).isoformat())
+        blink_client.save_session(blink.auth)  # tokens can rotate during any request
+        new = self.store.new_clips(clips)
+        log.info("%d recent clips, %d new", len(clips), len(new))
+        for clip in new:
+            try:
+                await self.process(blink, clip)
+            except Exception as error:  # left unrecorded, so the next poll retries it
+                log.error("%s %s failed: %s", clip["device_name"], clip["created_at"],
+                          getattr(error, "stderr", None) or error)
+            await asyncio.sleep(2)
+
+    def tidy(self):
+        """Remove old converted copies, which can be remade from the originals."""
+        cutoff = (st.now() - KEEP_READY).timestamp()
+        pending = {row["file"]: row["token"] for row in self.store.pending()}
+        for path in settings.READY.glob("*.mp4"):
+            if path.stat().st_mtime < cutoff:
+                if path.name in pending:
+                    self.store.decide(pending[path.name], st.EXPIRED)
+                path.unlink()
+
+    async def run(self):
+        listener = asyncio.create_task(self.ha.listen(self.on_action, self.on_connect))
+        try:
+            await self.connected.wait()
+            blink = await self.login()
+            log.info("Logged in to Blink. Cameras: %s", ", ".join(blink.cameras))
+            for name in self.options.cameras.keys() - set(blink.cameras):
+                log.warning("Camera %r in the options isn't on this Blink account", name)
+            while True:
+                try:
+                    await self.poll(blink)
+                    self.tidy()
+                except Exception:
+                    log.exception("Check failed; trying again later")
+                await asyncio.sleep(self.options.poll_seconds)
+        finally:
+            listener.cancel()
+
+
+async def main():
+    options = settings.load()
+    for folder in (settings.CLIPS, settings.READY):
+        folder.mkdir(parents=True, exist_ok=True)
+    async with ClientSession() as http:
+        await App(options, http).run()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("blinkpy").setLevel(logging.WARNING)
+    asyncio.run(main())

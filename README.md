@@ -1,26 +1,33 @@
-# animal-cam
+# Animal Cam
 
-Watches a Blink account for new clips, frames them for Instagram Reels, and decides
-locally whether each clip clearly shows an animal ("auto") or needs approval ("ask").
-Posting to Instagram and Home Assistant packaging are not built yet.
+A Home Assistant add-on that watches Blink cameras for new clips, makes vertical videos
+for Instagram Reels, and asks on your phone whether to post each one. Clips are checked
+for animals and people locally. **Instagram posting isn't built yet**: approved clips are
+only marked as approved.
 
-## Setup
+## Install
+
+1. In Home Assistant, go to Settings > Apps > Install app > menu > Repositories and add
+   `https://github.com/tfranovic/animal-cam`.
+2. Install Animal Cam. It builds on your machine and needs about 3 GB of disk.
+3. On the Configuration tab, enter your Blink login and your phone's notify action
+   (`mobile_app_...`), save, then start it.
+4. If Blink sends a verification code, reply to the notification with it.
+
+The first start asks about the newest clip from the last 24 hours, if there is one.
+
+## Good to know
+
+- `ask_always` asks about every clip. `auto_when_sure` approves clear animal clips and
+  asks about the rest, including any that may show a person.
+- Clips are in Media under `animal_cam`. Originals are kept; converted copies are removed
+  after 14 days, and clips you never answered expire with them.
+- The Blink connection is unofficial (blinkpy) and may break when Blink changes things.
+
+## Development
 
 Needs Python 3.13 and ffmpeg.
 
     python3.13 -m venv .venv
-    .venv/bin/pip install -r requirements.txt
-    mkdir -p models
-    curl -fL -o models/yolox_s.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_s.onnx
-    echo "c5c2d13e59ae883e6af3b45daea64af4833a4951c92d116ec270d9ddbe998063  models/yolox_s.onnx" | shasum -a 256 -c
-
-The CLIP models download automatically on first use.
-
-## Use
-
-    .venv/bin/python blink_test.py                      # log in to Blink and test a download
-    .venv/bin/python watcher.py                         # watch for new clips
-    .venv/bin/python watcher.py --once --backfill 2     # process the 2 newest and exit
-
-Framing (landscape, square or portrait), crop position and audio are set per camera in
-options.json. Login tokens, clips, models and state stay local and are ignored by git.
+    .venv/bin/pip install -r animal_cam/requirements.txt pytest pyyaml
+    .venv/bin/python -m pytest tests

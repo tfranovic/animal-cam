@@ -1,0 +1,20 @@
+configuration:
+  blink_username:
+    name: Blink email
+  blink_password:
+    name: Blink password
+  notify_service:
+    name: Phone to notify
+    description: The notify action for your phone, for example mobile_app_my_phone.
+  mode:
+    name: Approval mode
+    description: >-
+      ask_always asks about every clip. auto_when_sure approves clear animal
+      clips and asks about the rest, including any that may show a person.
+  poll_seconds:
+    name: Seconds between checks
+  cameras:
+    name: Cameras
+    description: >-
+      Names must match the Blink app. crop_position is the centre of the crop,
+      from 0 (left) to 100 (right), and is ignored for landscape.

@@ -14,7 +14,8 @@ import onnxruntime as ort
 from fastembed import ImageEmbedding, TextEmbedding
 from PIL import Image
 
-MODELS = Path(__file__).resolve().parent / "models"
+from settings import MODELS
+
 THREADS = 2
 ANIMAL_SCORE = 0.9
 ANIMAL_FRAMES = 2
@@ -76,12 +77,12 @@ def decide(clip):
         )
         frames = sorted(Path(tmp).glob("*.jpg"))
         if len(frames) < 4:
-            return "ask", "too few readable frames"
+            return "ask", "The clip is mostly unreadable."
         person = max(person_score(f) for f in frames)
         if person >= PERSON_SCORE:
-            return "ask", f"possible person ({person:.2f})"
+            return "ask", f"It may show a person ({person:.0%})."
         scores = animal_scores(frames[::2])
         hits = int((scores >= ANIMAL_SCORE).sum())
         if hits >= ANIMAL_FRAMES:
-            return "auto", f"animal in {hits} of {len(scores)} frames"
-        return "ask", f"no clear animal (best {scores.max():.2f}, {hits} strong frames)"
+            return "auto", f"Clear animal in {hits} of {len(scores)} frames."
+        return "ask", f"No clear animal (best match {scores.max():.0%})."
