@@ -1,0 +1,11 @@
+.venv/
+.blink_session.json
+.blink_session.tmp
+clips/
+__pycache__/
+ready/
+state.db*
+samples/
+models/
+.abra/
+.DS_Store
