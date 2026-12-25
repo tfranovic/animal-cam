@@ -242,3 +242,15 @@ def test_addon_defaults_are_valid(tmp_path):
     assert "blink_password" not in repr(loaded) and loaded.camera("Bird 1").framing == "square"
     labels = yaml.safe_load((ADDON / "translations/en.yaml").read_text())["configuration"]
     assert labels.keys() == config["schema"].keys()
+
+
+def test_settings_saved_by_the_first_version_still_work(tmp_path):
+    """Options added after 0.1.0 must be optional, or Home Assistant refuses to save."""
+    first = {"blink_username", "blink_password", "notify_service", "mode", "poll_seconds", "cameras"}
+    schema = yaml.safe_load((ADDON / "config.yaml").read_text())["schema"]
+    assert all(kind.endswith("?") for name, kind in schema.items() if name not in first)
+    raw = {"blink_username": "a", "blink_password": "b", "notify_service": "mobile_app_x",
+           "mode": "auto_when_sure", "poll_seconds": 120, "cameras": []}
+    (tmp_path / "o.json").write_text(json.dumps(raw))
+    loaded = settings.load(tmp_path / "o.json")
+    assert (loaded.catch_up_days, loaded.max_posts_per_day, loaded.post_to_instagram) == (7, 20, False)

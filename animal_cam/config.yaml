@@ -1,5 +1,5 @@
 name: Animal Cam
-version: "0.3.0"
+version: "0.3.1"
 slug: animal_cam
 description: Picks out animal clips from Blink cameras and asks on your phone before posting
 url: https://github.com/tfranovic/animal-cam
@@ -33,9 +33,9 @@ schema:
   notify_service: match(^(notify\.)?mobile_app_[a-z0-9_]+$)
   mode: list(ask_always|auto_when_sure)
   poll_seconds: int(60,3600)
-  post_to_instagram: bool
-  max_posts_per_day: int(1,100)
-  catch_up_days: int(1,60)
+  post_to_instagram: bool?
+  max_posts_per_day: int(1,100)?
+  catch_up_days: int(1,60)?
   instagram_token: password?
   r2_endpoint: url?
   r2_bucket: str?
