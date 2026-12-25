@@ -14,6 +14,8 @@ READY = MEDIA / "ready"
 
 FRAMINGS = ("landscape", "square", "portrait")  # portrait is 4:5
 MODES = ("ask_always", "auto_when_sure")
+INSTAGRAM_KEYS = ("instagram_token", "r2_endpoint", "r2_bucket", "r2_access_key_id",
+                  "r2_secret_access_key")
 
 
 @dataclass(frozen=True)
@@ -21,6 +23,7 @@ class CameraSettings:
     framing: str = "landscape"
     crop_position: int = 50  # horizontal centre of the crop, 0 (left) to 100 (right)
     audio: bool = False
+    caption: str = ""
 
     def __post_init__(self):
         if self.framing not in FRAMINGS:
@@ -39,6 +42,18 @@ class Options:
     mode: str
     poll_seconds: int
     cameras: dict
+    post_to_instagram: bool = False
+    max_posts_per_day: int = 5
+    instagram_token: str = field(default="", repr=False)
+    r2_endpoint: str = ""
+    r2_bucket: str = ""
+    r2_access_key_id: str = field(default="", repr=False)
+    r2_secret_access_key: str = field(default="", repr=False)
+
+    def __post_init__(self):
+        missing = [name for name in INSTAGRAM_KEYS if not getattr(self, name)]
+        if self.post_to_instagram and missing:
+            raise ValueError("post_to_instagram is on, but these are empty: " + ", ".join(missing))
 
     def camera(self, name):
         return self.cameras.get(name, CameraSettings())
@@ -60,4 +75,7 @@ def load(path=None):
         mode=raw["mode"],
         poll_seconds=max(60, int(raw["poll_seconds"])),
         cameras=cameras,
+        post_to_instagram=raw.get("post_to_instagram", False),
+        max_posts_per_day=raw.get("max_posts_per_day", 5),
+        **{key: (raw.get(key) or "").strip() for key in INSTAGRAM_KEYS},
     )

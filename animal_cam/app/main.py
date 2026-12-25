@@ -1,7 +1,4 @@
-"""Animal Cam: watch Blink, prepare clips, and decide or ask what to post.
-
-Instagram isn't connected yet, so approved clips are only marked as approved.
-"""
+"""Animal Cam: watch Blink, prepare clips, decide or ask what to post, and post it."""
 
 import asyncio
 import datetime as dt
@@ -16,6 +13,9 @@ import settings
 import store as st
 import video
 from homeassistant import HomeAssistant
+from instagram import Instagram
+from publisher import Publisher
+from r2 import R2
 
 log = logging.getLogger("animal_cam")
 LOOKBACK = dt.timedelta(hours=24)  # clips can reach the cloud late
@@ -31,6 +31,13 @@ class App:
         self.http = http
         self.store = st.Store(settings.DATA / "animal_cam.db")
         self.ha = HomeAssistant(http, options.notify_service)
+        self.publisher = None
+        if options.post_to_instagram:
+            self.publisher = Publisher(
+                options, self.store, Instagram(http, options.instagram_token),
+                R2(http, options.r2_endpoint, options.r2_bucket, options.r2_access_key_id,
+                   options.r2_secret_access_key), self.ha.notify)
+        self.yes = st.QUEUED if self.publisher else st.APPROVED
         self.connected = asyncio.Event()
         self.code_action = None
         self.code = None
@@ -60,18 +67,20 @@ class App:
         if self.code and action == self.code_action and not self.code.done():
             self.code.set_result((reply or "").strip())
             return
-        for prefix, status in (("ANIMAL_CAM_POST_", st.APPROVED), ("ANIMAL_CAM_SKIP_", st.SKIPPED)):
+        for prefix, status in (("ANIMAL_CAM_POST_", self.yes), ("ANIMAL_CAM_SKIP_", st.SKIPPED)):
             if action.startswith(prefix):
                 row = self.store.decide(action.removeprefix(prefix), status)
                 if row:
                     log.info("%s by you: %s", status, row["file"])
                     await self.ha.clear(f"animal_cam_{row['token']}")
-                    if status == st.APPROVED:
-                        await self.approved(row)
+                    if status == self.yes:
+                        self.approved(row)
 
-    async def approved(self, row):
-        """Instagram posting will go here."""
-        log.info("Approved, not posted (Instagram isn't connected yet): %s", row["file"])
+    def approved(self, row):
+        if self.publisher:
+            self.publisher.wake.set()
+        else:
+            log.info("Approved but not posted (post_to_instagram is off): %s", row["file"])
 
     async def ask_code(self):
         self.code_action = f"ANIMAL_CAM_CODE_{secrets.token_hex(8)}"
@@ -119,9 +128,12 @@ class App:
             log.exception("Could not check %s", source.name)
             verdict, reason = "ask", "It couldn't be checked."
         sure = verdict == "auto" and self.options.mode == "auto_when_sure"
-        row = self.store.add(clip, st.APPROVED if sure else st.PENDING, reason, source.name)
+        row = self.store.add(clip, self.yes if sure else st.PENDING, reason, source.name)
         log.info("%s: %s (%s)", source.name, row["status"], reason)
-        await (self.approved(row) if sure else self.ask(row))
+        if sure:
+            self.approved(row)
+        else:
+            await self.ask(row)
 
     async def poll(self, blink):
         clips = await blink.get_videos_metadata(since=(st.now() - LOOKBACK).isoformat())
@@ -140,14 +152,18 @@ class App:
         """Remove old converted copies, which can be remade from the originals."""
         cutoff = (st.now() - KEEP_READY).timestamp()
         pending = {row["file"]: row["token"] for row in self.store.pending()}
+        waiting = {row["file"] for row in self.store.with_status(st.QUEUED)}
         for path in settings.READY.glob("*.mp4"):
-            if path.stat().st_mtime < cutoff:
+            if path.stat().st_mtime < cutoff and path.name not in waiting:
                 if path.name in pending:
                     self.store.decide(pending[path.name], st.EXPIRED)
                 path.unlink()
 
     async def run(self):
-        listener = asyncio.create_task(self.ha.listen(self.on_action, self.on_connect))
+        tasks = [asyncio.create_task(self.ha.listen(self.on_action, self.on_connect))]
+        if self.publisher:
+            tasks.append(asyncio.create_task(self.publisher.run()))
+        log.info("Posting to Instagram is %s", "on" if self.publisher else "off")
         try:
             await self.connected.wait()
             blink = await self.login()
@@ -162,7 +178,8 @@ class App:
                     log.exception("Check failed; trying again later")
                 await asyncio.sleep(self.options.poll_seconds)
         finally:
-            listener.cancel()
+            for task in tasks:
+                task.cancel()
 
 
 async def main():

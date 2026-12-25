@@ -6,8 +6,10 @@ import sqlite3
 
 from dateutil.parser import isoparse
 
+# "approved" means approved while posting was off; those clips are never posted later.
 PENDING, APPROVED, SKIPPED, EXPIRED, TOO_SHORT = (
     "pending", "approved", "skipped", "expired", "too_short")
+QUEUED, PUBLISHING, POSTED, FAILED = "queued", "publishing", "posted", "failed"
 
 
 def now():
@@ -26,6 +28,10 @@ class Store:
             self.db.execute(
                 "CREATE TABLE IF NOT EXISTS clips (id TEXT PRIMARY KEY, token TEXT UNIQUE, "
                 "camera TEXT, created_at TEXT, seen_at TEXT, status TEXT, reason TEXT, file TEXT)")
+            columns = {r["name"] for r in self.db.execute("PRAGMA table_info(clips)")}
+            for column in ("container", "posted_at"):  # added in 0.2.0
+                if column not in columns:
+                    self.db.execute(f"ALTER TABLE clips ADD COLUMN {column} TEXT")
             self.db.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
             self.db.execute("INSERT OR IGNORE INTO meta VALUES ('started_at', ?)",
                             (now().isoformat(),))
@@ -44,7 +50,8 @@ class Store:
     def add(self, clip, status, reason, file):
         token = secrets.token_hex(8)
         with self.db:
-            self.db.execute("INSERT INTO clips VALUES (?,?,?,?,?,?,?,?)",
+            self.db.execute("INSERT INTO clips (id, token, camera, created_at, seen_at, status, "
+                            "reason, file) VALUES (?,?,?,?,?,?,?,?)",
                             (clip_id(clip), token, clip["device_name"], clip["created_at"],
                              now().isoformat(), status, reason, file))
         return self.get(token)
@@ -59,6 +66,28 @@ class Store:
                                       (status, token, PENDING)).rowcount
         return self.get(token) if changed else None
 
-    def pending(self):
+    def with_status(self, status):
         return self.db.execute(
-            "SELECT * FROM clips WHERE status=? ORDER BY created_at", (PENDING,)).fetchall()
+            "SELECT * FROM clips WHERE status=? ORDER BY created_at", (status,)).fetchall()
+
+    def pending(self):
+        return self.with_status(PENDING)
+
+    def set(self, token, status):
+        with self.db:
+            self.db.execute("UPDATE clips SET status=? WHERE token=?", (status, token))
+
+    def publishing(self, token, container):
+        with self.db:
+            self.db.execute("UPDATE clips SET status=?, container=? WHERE token=?",
+                            (PUBLISHING, container, token))
+
+    def posted(self, token):
+        with self.db:
+            self.db.execute("UPDATE clips SET status=?, posted_at=? WHERE token=?",
+                            (POSTED, now().isoformat(), token))
+
+    def posted_last_day(self):
+        since = (now() - dt.timedelta(days=1)).isoformat()
+        return self.db.execute("SELECT COUNT(*) FROM clips WHERE status=? AND posted_at>?",
+                               (POSTED, since)).fetchone()[0]

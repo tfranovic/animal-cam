@@ -2,8 +2,7 @@
 
 A Home Assistant add-on that watches Blink cameras for new clips, makes vertical videos
 for Instagram Reels, and asks on your phone whether to post each one. Clips are checked
-for animals and people locally. **Instagram posting isn't built yet**: approved clips are
-only marked as approved.
+for animals and people locally.
 
 ## Install
 
@@ -15,6 +14,20 @@ only marked as approved.
 4. If Blink sends a verification code, reply to the notification with it.
 
 The first start asks about the newest clip from the last 24 hours, if there is one.
+
+## Connect Instagram
+
+Needs an Instagram Business or Creator account and a Cloudflare account.
+
+1. **Cloudflare:** create a private R2 bucket. Under R2 > API Tokens > Manage, create a token
+   with Object Read & Write for that bucket only. Note the access key ID, secret access key
+   and S3 API address.
+2. **Meta:** at developers.facebook.com, create a Business app and add Instagram. Under
+   Instagram > API setup with Instagram business login, add your account and choose
+   Generate token.
+3. Enter these on the Configuration tab, turn on Post to Instagram, and restart the add-on.
+
+Each video is on R2 only while Instagram fetches it, behind a link that expires in an hour.
 
 ## Good to know
 
@@ -29,5 +42,5 @@ The first start asks about the newest clip from the last 24 hours, if there is o
 Needs Python 3.13 and ffmpeg.
 
     python3.13 -m venv .venv
-    .venv/bin/pip install -r animal_cam/requirements.txt pytest pyyaml
+    .venv/bin/pip install -r animal_cam/requirements.txt pytest pyyaml botocore
     .venv/bin/python -m pytest tests
