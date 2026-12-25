@@ -15,36 +15,43 @@ RETRY_SECONDS = 300
 IDLE_SECONDS = 600
 
 
+def stamp(camera, created_at):
+    """The caption line that identifies a clip."""
+    when = settings.eastern(created_at)
+    return f"{camera} • {when:%B} {when.day}, {when.year} at {when:%-I:%M %p %Z}"
+
+
 def caption(row, text):
     """The camera's own text, if any, then its name and the Eastern recording time."""
-    when = settings.eastern(row["created_at"])
-    stamp = f"{row['camera']} • {when:%B} {when.day}, {when.year} at {when:%-I:%M %p %Z}"
-    return f"{text.strip()}\n\n{stamp}".strip()
+    return f"{text.strip()}\n\n{stamp(row['camera'], row['created_at'])}".strip()
 
 
 class Publisher:
-    def __init__(self, options, store, instagram, r2, tell):
+    def __init__(self, options, store, instagram, r2, tell, remake=None):
         self.options, self.store = options, store
         self.instagram, self.r2, self.tell = instagram, r2, tell
+        self.remake = remake  # recreates a converted video that was tidied away
+        self.lock = asyncio.Lock()  # held while a clip is going out
         self.wake = asyncio.Event()
         self.caught_up = asyncio.Event()  # set once older missed clips are queued
         self.tries = {}
         self.requeued = False
         self.complained = False
+        self.paused = False  # set during a check, so clips go out in order afterwards
 
-    async def requeue(self):
-        """At startup, queue every approved clip that never made it to Instagram."""
-        for row in self.store.with_status(st.APPROVED):
-            self.store.set(row["token"], st.QUEUED)
-        for row in self.store.with_status(st.FAILED):
-            if row["container"] and await self.instagram.status(row["container"]) == "PUBLISHED":
-                self.store.posted(row["token"])
-            else:
+    def requeue(self):
+        """Queue every approved or failed clip that never made it to Instagram."""
+        for status in (st.APPROVED, st.FAILED):
+            for row in self.store.with_status(status):
                 self.store.set(row["token"], st.QUEUED)
 
+    async def connect(self):
+        if not self.instagram.user_id:
+            log.info("Connected to Instagram as %s", await self.instagram.connect())
+
     async def run(self):
-        await self.caught_up.wait()
         while True:
+            await self.caught_up.wait()
             self.wake.clear()
             delay = IDLE_SECONDS
             try:
@@ -64,15 +71,15 @@ class Publisher:
                 pass
 
     async def step(self):
-        if not self.instagram.user_id:
-            log.info("Connected to Instagram as %s", await self.instagram.connect())
+        await self.connect()
         if not self.requeued:
-            await self.requeue()
+            self.requeue()
             self.requeued = True
         if warning := await self.instagram.refresh():
             await self.tell(warning)
         for row in self.store.with_status(st.PUBLISHING):
-            await self.settle(row)
+            async with self.lock:
+                await self.settle(row)
         while queued := self.store.with_status(st.QUEUED):
             if self.store.posted_last_day() >= self.options.max_posts_per_day:
                 log.info("Daily limit reached; %d clips waiting", len(queued))
@@ -80,13 +87,20 @@ class Publisher:
             if not await self.instagram.has_room():
                 log.info("Instagram's own limit reached; %d clips waiting", len(queued))
                 return
-            await self.post(queued[0])
+            async with self.lock:
+                row = self.store.get(queued[0]["token"])
+                if row["status"] == st.QUEUED:
+                    await self.post(row)
+            if self.paused:
+                return
 
     async def post(self, row):
         token = row["token"]
         path = settings.READY / row["file"]
-        if not path.exists():
-            return await self.fail(row, "the converted video is gone")
+        if row["container"] and await self.instagram.status(row["container"]) == "PUBLISHED":
+            return await self.done(row)  # an earlier attempt did go through
+        if not path.exists() and not (self.remake and await self.remake(row)):
+            return await self.fail(row, "the video file is gone")
         key = f"{token}.mp4"
         try:
             try:
@@ -105,15 +119,16 @@ class Publisher:
                 raise
             return await self.fail(row, str(error))
         # Written down first: if we stop here, settle() finds out what happened.
-        self.store.publishing(token, container)
+        if not self.store.publishing(token, container):
+            return  # skipped while the video was being prepared
         try:
-            await self.instagram.publish(container)
+            media_id = await self.instagram.publish(container)
         except InstagramError as error:
             return await self.fail(row, str(error))
         except (aiohttp.ClientError, TimeoutError):
             await asyncio.sleep(10)
             return await self.settle(self.store.get(token))
-        await self.done(row)
+        await self.done(row, media_id)
 
     async def settle(self, row):
         """Work out whether an interrupted publish went through."""
@@ -123,12 +138,18 @@ class Publisher:
         else:
             await self.fail(row, f"posting was interrupted ({status}); check Instagram")
 
-    async def done(self, row):
-        self.store.posted(row["token"])
+    async def done(self, row, media_id=None):
+        self.store.posted(row["token"], media_id)
+        if media_id:
+            try:
+                self.store.posted(row["token"], media_id, await self.instagram.permalink(media_id))
+            except Exception as error:  # only the link in the ledger is missing
+                log.warning("Could not get the post's link: %s", error)
         log.info("Posted %s", row["file"])
         await self.tell(f"Posted the {row['camera']} clip to Instagram.")
 
     async def fail(self, row, why):
-        self.store.set(row["token"], st.FAILED)
+        if not self.store.set(row["token"], st.FAILED, (st.QUEUED, st.PUBLISHING)):
+            return  # skipped meanwhile
         log.error("Not posted: %s: %s", row["file"], why)
         await self.tell(f"Couldn't post the {row['camera']} clip: {why}")

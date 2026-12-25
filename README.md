@@ -34,6 +34,14 @@ Needs an Instagram Business or Creator account and a Cloudflare account.
 
 Each video is on R2 only while Instagram fetches it, behind a link that expires in an hour.
 
+## The Animal Cam page
+
+Turn on Show in sidebar, or choose Open web UI. It lists every clip and what happened to it, and
+lets you watch, post or skip clips. "Check and upload missing clips" compares the clips still on
+Blink (up to 60 days) with this list and with your Instagram posts, and handles the ones that
+were not uploaded, oldest first, using your approval mode and daily limit. Skipped clips stay
+skipped. Posts that are no longer on Instagram are marked, not posted again.
+
 ## Good to know
 
 - `ask_always` asks about every clip. `auto_when_sure` approves clear animal clips and

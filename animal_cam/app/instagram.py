@@ -47,6 +47,7 @@ class Instagram:
         if self.since is None:
             self._save(token)
         self.user_id = None
+        self.captions = True  # whether the last list of posts came with captions
 
     def _save(self, token):
         self.token, self.since = token, time.time()
@@ -151,5 +152,35 @@ class Instagram:
             return True  # max_posts_per_day still applies
 
     async def publish(self, container):
-        await self._call("POST", f"{VERSION}/{self.user_id}/media_publish",
-                         body={"creation_id": container})
+        """Publish a prepared video. Returns the new post's id."""
+        return (await self._call("POST", f"{VERSION}/{self.user_id}/media_publish",
+                                 body={"creation_id": container})).get("id")
+
+    async def permalink(self, media_id):
+        return (await self._call("GET", f"{VERSION}/{media_id}",
+                                 {"fields": "permalink"})).get("permalink")
+
+    async def posts(self):
+        """Every post on the account, newest first. Raises rather than return part of the list."""
+        fields = "id,caption,timestamp,permalink"
+        try:
+            found = await self._posts(fields)
+            self.captions = not found or any("caption" in post for post in found)
+            return found
+        except InstagramError as error:  # captions may not be offered with Unified login
+            log.warning("Could not read captions (%s); comparing without them", error)
+            self.captions = False
+            return await self._posts("id,timestamp,permalink")
+
+    async def _posts(self, fields):
+        found, after = [], None
+        while True:
+            params = {"fields": fields, "limit": "100", **({"after": after} if after else {})}
+            page = await self._call("GET", f"{VERSION}/{self.user_id}/media", params)
+            found += page["data"]
+            paging = page.get("paging") or {}
+            previous, after = after, (paging.get("cursors") or {}).get("after")
+            if not paging.get("next"):
+                return found
+            if not after or after == previous:
+                raise InstagramError("Instagram's list of posts could not be read completely")

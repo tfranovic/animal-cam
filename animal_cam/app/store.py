@@ -10,6 +10,7 @@ from dateutil.parser import isoparse
 PENDING, APPROVED, SKIPPED, EXPIRED, TOO_SHORT = (
     "pending", "approved", "skipped", "expired", "too_short")
 QUEUED, PUBLISHING, POSTED, FAILED = "queued", "publishing", "posted", "failed"
+REMOVED = "removed"  # posted by us, but no longer on Instagram
 
 
 def now():
@@ -29,7 +30,7 @@ class Store:
                 "CREATE TABLE IF NOT EXISTS clips (id TEXT PRIMARY KEY, token TEXT UNIQUE, "
                 "camera TEXT, created_at TEXT, seen_at TEXT, status TEXT, reason TEXT, file TEXT)")
             columns = {r["name"] for r in self.db.execute("PRAGMA table_info(clips)")}
-            for column in ("container", "posted_at"):  # added in 0.2.0
+            for column in ("container", "posted_at", "media_id", "permalink"):  # added later
                 if column not in columns:
                     self.db.execute(f"ALTER TABLE clips ADD COLUMN {column} TEXT")
 
@@ -66,21 +67,36 @@ class Store:
     def pending(self):
         return self.with_status(PENDING)
 
-    def set(self, token, status):
+    def all(self):
+        return self.db.execute("SELECT * FROM clips ORDER BY created_at").fetchall()
+
+    def set(self, token, status, only_from=None):
+        """Change a clip's status. Returns False if it wasn't in one of `only_from`."""
+        old = self.get(token)
+        if old is None or (only_from and old["status"] not in only_from):
+            return False
         with self.db:
             self.db.execute("UPDATE clips SET status=? WHERE token=?", (status, token))
+            if old["status"] == REMOVED:  # a repost must not be mistaken for the old post
+                self.db.execute("UPDATE clips SET container=NULL, media_id=NULL, permalink=NULL, "
+                                "posted_at=NULL WHERE token=?", (token,))
+        return True
 
     def publishing(self, token, container):
+        """Record that a queued clip is about to go out. False if it was skipped meanwhile."""
         with self.db:
-            self.db.execute("UPDATE clips SET status=?, container=? WHERE token=?",
-                            (PUBLISHING, container, token))
+            return self.db.execute(
+                "UPDATE clips SET status=?, container=? WHERE token=? AND status=?",
+                (PUBLISHING, container, token, QUEUED)).rowcount == 1
 
-    def posted(self, token):
+    def posted(self, token, media_id=None, permalink=None, when=None):
         with self.db:
-            self.db.execute("UPDATE clips SET status=?, posted_at=? WHERE token=?",
-                            (POSTED, now().isoformat(), token))
+            self.db.execute(
+                "UPDATE clips SET status=?, posted_at=COALESCE(posted_at, ?), "
+                "media_id=COALESCE(?, media_id), permalink=COALESCE(?, permalink) WHERE token=?",
+                (POSTED, (when or now()).isoformat(), media_id, permalink, token))
 
     def posted_last_day(self):
         since = (now() - dt.timedelta(days=1)).isoformat()
-        return self.db.execute("SELECT COUNT(*) FROM clips WHERE status=? AND posted_at>?",
-                               (POSTED, since)).fetchone()[0]
+        return self.db.execute("SELECT COUNT(*) FROM clips WHERE status IN (?,?) AND posted_at>?",
+                               (POSTED, REMOVED, since)).fetchone()[0]

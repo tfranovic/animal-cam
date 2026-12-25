@@ -1,5 +1,5 @@
 name: Animal Cam
-version: "0.4.0"
+version: "0.5.0"
 slug: animal_cam
 description: Picks out animal clips from Blink cameras and asks on your phone before posting
 url: https://github.com/tfranovic/animal-cam
@@ -9,6 +9,10 @@ arch:
 startup: application
 boot: auto
 homeassistant_api: true
+ingress: true
+ingress_port: 8099
+panel_title: Animal Cam
+panel_icon: mdi:paw
 map:
   - type: media
     read_only: false

@@ -1,0 +1,126 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Animal Cam</title>
+<style>
+:root { color-scheme: light dark; --bg: #f5f6f4; --card: #fff; --text: #1d211c; --dim: #5d665b;
+  --line: #dde1da; --main: #2f6b3c; --on-main: #fff; --bad: #a83226; --wait: #8a5a00; }
+@media (prefers-color-scheme: dark) { :root { --bg: #141713; --card: #1e221d; --text: #e8ebe6;
+  --dim: #a0a99d; --line: #343a32; --main: #8fce9b; --on-main: #10240f; --bad: #f19a8f; --wait: #e8bd6a; } }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, sans-serif; }
+main { max-width: 860px; margin: 0 auto; padding: 20px 16px 48px; }
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+h1 { font-size: 1.4rem; margin: 0; }
+button { font: inherit; border: 1px solid var(--line); border-radius: 8px; background: var(--card);
+  color: var(--text); padding: 7px 14px; min-height: 40px; cursor: pointer; }
+button.main { background: var(--main); border-color: var(--main); color: var(--on-main); font-weight: 600; }
+button:disabled { opacity: .55; cursor: default; }
+button:focus-visible, a:focus-visible { outline: 3px solid var(--main); outline-offset: 2px; }
+#status { margin: 14px 0; color: var(--dim); min-height: 1.45em; }
+#status.bad { color: var(--bad); }
+nav { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+nav button[aria-pressed=true] { border-color: var(--main); color: var(--main); font-weight: 600; }
+ul { list-style: none; margin: 0; padding: 0; background: var(--card); border: 1px solid var(--line); border-radius: 12px; }
+li { display: grid; grid-template-columns: 1fr auto; gap: 4px 16px; padding: 12px 16px; align-items: center; }
+li + li { border-top: 1px solid var(--line); }
+.when { font-weight: 600; }
+.note { color: var(--dim); font-size: .92rem; overflow-wrap: anywhere; }
+.state { font-weight: 600; }
+.posted { color: var(--main); } .failed, .removed { color: var(--bad); }
+.pending, .queued, .publishing, .approved { color: var(--wait); }
+.do { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; justify-content: flex-end; }
+a { color: var(--main); }
+video { grid-column: 1 / -1; width: 100%; max-height: 70vh; border-radius: 8px; background: #000; }
+#more { margin-top: 14px; }
+@media (max-width: 520px) { li { grid-template-columns: 1fr; } .do { justify-content: flex-start; } }
+</style>
+</head>
+<body>
+<main>
+  <header><h1>Animal Cam</h1><button class="main" id="check">Check and upload missing clips</button></header>
+  <p id="status" role="status">Loading…</p>
+  <nav id="filters" aria-label="Filter clips"></nav>
+  <ul id="list"></ul>
+  <button id="more" hidden>Show more</button>
+</main>
+<script>
+const STATES = {
+  posted: "Uploaded", skipped: "Skipped", pending: "Waiting for you", queued: "Waiting to upload",
+  publishing: "Uploading", approved: "Approved, posting is off", failed: "Upload failed",
+  removed: "Not on Instagram anymore", expired: "Never answered", too_short: "Too short" };
+const GROUPS = { All: null, Uploaded: ["posted"], Skipped: ["skipped"],
+  Waiting: ["pending", "queued", "publishing", "approved"],
+  "Not uploaded": ["failed", "removed", "expired", "too_short"] };
+const CAN_POST = ["pending", "skipped", "failed", "removed", "expired"];
+const CAN_SKIP = ["pending", "queued", "approved", "failed"];
+const $ = id => document.getElementById(id);
+let data = null, group = "All", shown = 50, playing = null, drawn = "", problem = "";
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+async function send(path) {
+  problem = "";
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "X-Animal-Cam": "1" } });
+    if (!r.ok) problem = (await r.json().catch(() => ({}))).problem || "That didn\u2019t work. Try again.";
+  } catch { problem = "Can\u2019t reach the add-on. Is it running?"; }
+  await load();
+}
+function row(c) {
+  const li = el("li"), info = el("div"), act = el("div", "", "do");
+  info.append(el("div", c.camera + ", " + c.when, "when"), el("span", STATES[c.status] || c.status, "state " + c.status));
+  if (c.reason) info.append(el("div", c.reason, "note"));
+  if (c.link && c.status === "posted") { const a = el("a", "See post"); a.href = c.link; a.target = "_blank"; a.rel = "noopener"; act.append(a); }
+  const button = (text, run) => { const b = el("button", text); b.onclick = run; act.append(b); };
+  if (c.video) button(playing === c.token ? "Close" : "Watch", () => { playing = playing === c.token ? null : c.token; draw(true); });
+  if (CAN_POST.includes(c.status)) button("Post", () => send(`api/clips/${c.token}/post`));
+  if (CAN_SKIP.includes(c.status)) button("Skip", () => send(`api/clips/${c.token}/skip`));
+  li.append(info, act);
+  if (playing === c.token) { const v = el("video"); v.controls = true; v.autoplay = true; v.muted = true; v.playsInline = true; v.src = `api/clips/${c.token}/video`; li.append(v); }
+  return li;
+}
+function draw(force) {
+  const s = $("status");
+  s.textContent = problem || data.check.message;
+  s.className = problem || data.check.failed ? "bad" : "";
+  $("check").disabled = data.check.running;
+  const now = JSON.stringify([data.clips, group, shown]);
+  if (!force && now === drawn) return;  // keep a playing video and keyboard focus
+  drawn = now;
+  $("filters").replaceChildren(...Object.entries(GROUPS).map(([name, states]) => {
+    const n = data.clips.filter(c => !states || states.includes(c.status)).length;
+    const b = el("button", `${name} (${n})`);
+    b.setAttribute("aria-pressed", name === group);
+    b.onclick = () => { group = name; shown = 50; draw(true); };
+    return b;
+  }));
+  const clips = data.clips.filter(c => !GROUPS[group] || GROUPS[group].includes(c.status));
+  $("list").replaceChildren(...clips.slice(0, shown).map(row));
+  if (!clips.length) $("list").append(el("li", "No clips here yet."));
+  $("more").hidden = clips.length <= shown;
+}
+async function load() {
+  try {
+    const r = await fetch("api/ledger");
+    if (!r.ok) throw 0;
+    data = await r.json();
+    draw();
+  } catch {
+    $("status").textContent = "Can\u2019t reach the add-on. Is it running?";
+    $("status").className = "bad";
+  }
+}
+$("check").onclick = () => send("api/check");
+$("more").onclick = () => { shown += 50; draw(true); };
+load();
+setInterval(() => { if (!document.hidden) load(); }, 4000);
+</script>
+</body>
+</html>

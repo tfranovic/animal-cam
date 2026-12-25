@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import sqlite3
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -12,7 +13,7 @@ from aiohttp import ClientSession, web
 from test_app import clip, options, paths, run  # noqa: F401  (also sets the import path)
 import dataclasses
 
-import instagram, publisher, r2, settings, store  # noqa: E401
+import detect, instagram, main, publisher, r2, reconcile, settings, store, video, web as page  # noqa: E401
 
 
 def test_signature_matches_botocore(monkeypatch):
@@ -36,6 +37,7 @@ class Fake:
         self.publish_mode, self.process = publish, process
         self.objects, self.published, self.log, self.refreshes = {}, [], [], 0
         self.made, self.quota = 0, 50
+        self.posts, self.captions = [], True
         self.accounts, self.expires = [{"id": "9", "username": "cam"}], 0
 
     async def start(self):
@@ -66,6 +68,19 @@ class Fake:
             return web.json_response({"data": {"expires_at": self.expires}})
         if path.endswith("/me"):
             return web.json_response({"data": [{"user_id": "9", "username": "cam"}]})
+        if path.endswith("/9/media") and request.method == "GET":
+            if self.posts is None:
+                return web.json_response({"error": {"message": "no list"}}, status=400)
+            if "caption" in request.query["fields"] and not self.captions:
+                return web.json_response({"error": {"message": "no captions"}}, status=400)
+            start = int(request.query.get("after", 0))
+            end = start + 2  # small pages
+            data = [{k: v for k, v in p.items() if k in request.query["fields"]}
+                    for p in self.posts[start:end]]
+            more = {"next": "x"} if end < len(self.posts) else {}
+            return web.json_response({"data": data, "paging": {"cursors": {"after": str(end)}, **more}})
+        if path.endswith("/m1"):
+            return web.json_response({"permalink": "https://insta/m1"})
         if path.endswith("/9/media"):
             body = await request.json()
             assert body["media_type"] == "REELS" and body["caption"].startswith("hi\n\nBird 1 • ")
@@ -127,6 +142,9 @@ def test_publish(paths, mode, status, count, token):  # noqa: F811
             assert s.get(row["token"])["status"] == status
             assert len(fake.published) == count and len(told) == 1
             assert not fake.objects  # the temporary copy is gone
+            if mode == "ok":
+                assert (s.get(row["token"])["media_id"], s.get(row["token"])["permalink"]) == (
+                    "m1", "https://insta/m1")
         await fake.runner.cleanup()
     run(go())
 
@@ -262,3 +280,178 @@ def test_old_database_upgrades(tmp_path):
 def test_missing_keys_are_named():
     with pytest.raises(ValueError, match="r2_bucket"):
         dataclasses.replace(options("ask_always"), post_to_instagram=True, instagram_token="x")
+
+
+def item(key, status="new", created="2026-12-25T15:06:10+00:00", media_id=None, posted_at=None):
+    return {"key": key, "camera": "Bird 1", "created_at": created, "status": status,
+            "media_id": media_id, "posted_at": posted_at}
+
+
+def post(n, text=None, at="2026-12-25T18:00:00+0000"):
+    return {"id": n, "timestamp": at, **({"caption": text} if text else {})}
+
+
+def test_matching():
+    line = "Bird 1 • December 25, 2026 at 10:06 AM EST"
+    assert reconcile.match([item("a", media_id="p")], [post("p")]) == {"a": post("p")}
+    assert reconcile.match([item("a")], [post("p", f"Hi\n\n{line}")]).keys() == {"a"}
+    assert reconcile.match([item("a")], [post("p", f"Big {line}"), post("q")]) == {}
+    # two clips in the same minute and one post: the one we know we posted gets it
+    two = [item("a"), item("b", "posted", "2026-12-25T15:06:50+00:00")]
+    assert reconcile.match(two, [post("p", line)]).keys() == {"b"}
+    # no captions: only our own posted clips match by time, never new ones
+    timed = [item("a"), item("b", "posted", posted_at="2026-12-25T18:01:00+00:00")]
+    assert reconcile.match(timed, [post("p")]).keys() == {"b"}
+
+
+class Blink:
+    def __init__(self, clips):
+        self.clips = clips
+        self.auth = SimpleNamespace(login_attributes={"token": "t"})
+
+    async def get_videos_metadata(self, since, stop=10):
+        return self.clips
+
+    async def do_http_get(self, _):
+        async def read():
+            return b"0000ftyp"
+        return SimpleNamespace(status=200, read=read)
+
+
+@pytest.fixture
+def app_parts(paths, monkeypatch):  # noqa: F811
+    monkeypatch.setenv("SUPERVISOR_TOKEN", "tok")
+    monkeypatch.setattr(video, "probe_seconds", lambda _: 10)
+    monkeypatch.setattr(video, "convert", lambda src, dst, cam: dst.write_bytes(b"video"))
+    monkeypatch.setattr(detect, "decide", lambda _: ("auto", "Clear animal."))
+    monkeypatch.setattr(page, "PROXY", "127.0.0.1")
+
+    def build(fake, http, mode="auto_when_sure"):
+        pub, s, told = make(fake, http, paths, limit=50)
+        app = main.App(options(mode), http)
+        app.store, app.publisher, app.yes = s, pub, store.QUEUED
+        pub.remake = app.remake
+
+        async def quiet(*args, **data):
+            return True
+        app.ha.notify = quiet
+        return app, s, pub
+    return build
+
+
+@pytest.mark.parametrize("captions", [True, False])
+def test_check_compares_everything(app_parts, captions):
+    async def go():
+        fake = Fake()
+        fake.captions = captions
+        await fake.start()
+        async with ClientSession() as http:
+            app, s, pub = app_parts(fake, http)
+            clips = [clip(n, -100 * n) for n in range(1, 10)]
+            app.blink = Blink(clips)
+            long_ago = store.now() - dt.timedelta(hours=5)
+            rows = {n: s.add(clips[n - 1], status, "", clips[n - 1]["media"].strip("/") + ".mp4")
+                    for n, status in {1: "posted", 2: "posted", 3: "skipped", 4: "failed",
+                                      5: "expired", 6: "pending", 7: "posted"}.items()}
+            s.posted(rows[1]["token"], "A", when=long_ago)
+            s.posted(rows[2]["token"], "GONE", when=long_ago)  # deleted on Instagram
+            s.posted(rows[7]["token"], when=long_ago)  # posted before ids were kept
+            stamp8 = publisher.stamp("Bird 1", clips[7]["created_at"])
+            at = long_ago.strftime("%Y-%m-%dT%H:%M:%S+0000")
+            fake.posts = [post("X", "holiday photo", "2026-01-01T00:00:00+0000"), post("A", "x", at),
+                          post("B", publisher.stamp("Bird 1", clips[6]["created_at"]), at),
+                          post("C", stamp8, "2026-12-01T00:00:00+0000")]
+            assert app.start_check() is None
+            assert app.start_check() == "A check is already running."
+            await app.check_task
+            assert not app.check["failed"], app.check
+            assert ("share captions" in app.check["message"]) is not captions
+            state = {r["id"]: r["status"] for r in s.all()}
+            assert state == {"1": "posted", "2": "removed", "3": "skipped", "4": "queued",
+                             "5": "queued", "6": "queued", "7": "posted", "9": "queued",
+                             "8": "posted" if captions else "queued"}
+            assert s.get(rows[7]["token"])["media_id"] == "B"
+            assert [r["id"] for r in s.with_status("queued")][0] == "9"  # oldest first
+            await pub.step()
+            assert not s.with_status("queued") and len(fake.published) == (4 if captions else 5)
+        await fake.runner.cleanup()
+    run(go())
+
+
+def test_check_stops_if_instagram_or_blink_cannot_be_read(app_parts):
+    async def go():
+        fake = Fake()
+        await fake.start()
+        async with ClientSession() as http:
+            app, s, pub = app_parts(fake, http)
+            assert "Not connected" in app.start_check()
+            for posts, clips in ((None, [clip(1, -5)]), ([], [])):
+                fake.posts, app.blink = posts, Blink(clips)
+                app.start_check()
+                await app.check_task
+                assert app.check["failed"] and not s.all() and pub.caught_up.is_set()
+        await fake.runner.cleanup()
+    run(go())
+
+
+def test_page(app_parts, monkeypatch):
+    async def go():
+        fake = Fake()
+        await fake.start()
+        async with ClientSession() as http:
+            app, s, pub = app_parts(fake, http, "ask_always")
+            one = s.add(clip(1, -9), store.PENDING, "why", "v.mp4")["token"]
+            gone = s.add(clip(2, -8), store.QUEUED, "", "v.mp4")["token"]
+            s.publishing(gone, "c0")
+            s.posted(gone, "OLD")
+            runner = await page.start(app, 0)
+            url = f"http://127.0.0.1:{runner.addresses[0][1]}/"
+            ok = {"X-Animal-Cam": "1"}
+
+            async def go_post(path, headers=ok):
+                async with http.post(url + path, headers=headers) as r:
+                    return r.status
+            async with http.get(url) as r:
+                assert r.status == 200 and "Animal Cam" in await r.text()
+            async with http.get(url + "api/ledger") as r:
+                assert [c["status"] for c in (await r.json())["clips"]] == ["posted", "pending"]
+            async with http.get(url + f"api/clips/{one}/video") as r:
+                assert await r.read() == b"video"
+            assert await go_post(f"api/clips/{one}/skip", {}) == 403
+            assert await go_post(f"api/clips/{one}/skip") == 200
+            assert s.get(one)["status"] == "skipped"
+            assert await go_post(f"api/clips/{one}/post") == 200
+            assert s.get(one)["status"] == "queued"
+            assert await go_post(f"api/clips/{gone}/post") == 409  # already up
+            assert await go_post("api/clips/nope/post") == 409
+            assert await go_post("api/check") == 409  # no Blink yet
+            s.set(gone, store.REMOVED)
+            assert await go_post(f"api/clips/{gone}/post") == 200
+            assert s.get(gone)["container"] is None and s.get(gone)["media_id"] is None
+            await pub.step()
+            assert len(fake.published) == 2
+            monkeypatch.setattr(page, "PROXY", "172.30.32.2")
+            async with http.get(url) as r:
+                assert r.status == 403
+            await runner.cleanup()
+        await fake.runner.cleanup()
+    run(go())
+
+
+def test_skipping_while_the_video_is_prepared(app_parts):
+    async def go():
+        fake = Fake()
+        await fake.start()
+        async with ClientSession() as http:
+            app, s, pub = app_parts(fake, http)
+            row = s.add(clip(1), store.QUEUED, "", "v.mp4")
+            real = pub.instagram.prepare
+
+            async def prepare(*args):
+                assert await app.choose(row["token"], post=False)
+                return await real(*args)
+            pub.instagram.prepare = prepare
+            await pub.step()
+            assert s.get(row["token"])["status"] == "skipped" and not fake.published
+        await fake.runner.cleanup()
+    run(go())
